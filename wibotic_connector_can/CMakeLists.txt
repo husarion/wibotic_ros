@@ -45,9 +45,8 @@ target_include_directories(
          ${CMAKE_CURRENT_BINARY_DIR}/uavcan/include
          ${CMAKE_CURRENT_BINARY_DIR}/linux_uavcan/include)
 
-target_link_libraries(
-  wibotic_connector_can wibotic_can_driver rclcpp::rclcpp ${std_srvs_TARGETS}
-  ${wibotic_msgs_TARGETS})
+target_link_libraries(wibotic_connector_can wibotic_can_driver rclcpp::rclcpp
+                      ${std_srvs_TARGETS} ${wibotic_msgs_TARGETS})
 
 install(TARGETS wibotic_connector_can wibotic_can_driver
         DESTINATION lib/${PROJECT_NAME})
