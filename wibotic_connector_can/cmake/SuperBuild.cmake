@@ -20,7 +20,12 @@ ExternalProject_Add(
   GIT_REPOSITORY https://github.com/OpenCyphal-Garage/libcyphal/
   GIT_TAG dcc3a4de237b7482e04543d2393c3a9385685312
   PREFIX uavcan
-  CMAKE_ARGS -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}/uavcan)
+  # libuavcan asks for CMake 2.8; CMake 4 (Lyrical) refuses anything below 3.5.
+  # The static libuavcan.a is linked into the shared wibotic_can_driver, so it
+  # needs PIC.
+  CMAKE_ARGS -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}/uavcan
+             -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+             -DCMAKE_POSITION_INDEPENDENT_CODE=ON)
 
 ExternalProject_Add(
   linux_uavcan

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.11)
+cmake_minimum_required(VERSION 3.20)
 project(wibotic_connector_can)
 
 option(USE_SUPERBUILD "Whether or not a superbuild should be invoked" ON)
@@ -30,8 +30,6 @@ target_include_directories(
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<INSTALL_INTERFACE:include>)
 
-ament_target_dependencies(wibotic_can_driver ${PACKAGE_DEPENDENCIES})
-
 set(UAVCAN_LIB ${CMAKE_CURRENT_BINARY_DIR}/uavcan/lib/libuavcan.a)
 
 target_link_libraries(wibotic_can_driver ${UAVCAN_LIB} rt)
@@ -47,9 +45,9 @@ target_include_directories(
          ${CMAKE_CURRENT_BINARY_DIR}/uavcan/include
          ${CMAKE_CURRENT_BINARY_DIR}/linux_uavcan/include)
 
-ament_target_dependencies(wibotic_connector_can ${PACKAGE_DEPENDENCIES})
-
-target_link_libraries(wibotic_connector_can wibotic_can_driver)
+target_link_libraries(
+  wibotic_connector_can wibotic_can_driver rclcpp::rclcpp ${std_srvs_TARGETS}
+  ${wibotic_msgs_TARGETS})
 
 install(TARGETS wibotic_connector_can wibotic_can_driver
         DESTINATION lib/${PROJECT_NAME})
@@ -67,8 +65,9 @@ if(BUILD_TESTING)
     ${PROJECT_NAME}_test_wibotic_can_driver_node
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
            $<INSTALL_INTERFACE:include>)
-  target_link_libraries(${PROJECT_NAME}_test_wibotic_can_driver_node
-                        wibotic_can_driver)
+  target_link_libraries(
+    ${PROJECT_NAME}_test_wibotic_can_driver_node wibotic_can_driver
+    rclcpp::rclcpp ${std_srvs_TARGETS} ${wibotic_msgs_TARGETS})
 
   # Integration tests
   option(TEST_INTEGRATION "Run integration tests" ON)
