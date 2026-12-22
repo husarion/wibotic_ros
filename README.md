@@ -1,14 +1,16 @@
 # wibotic_ros
 
-The repository contains `wibotic_connector_can` and `wibotic_msgs` packages. It reads a CAN Bus thanks to the uavcan library and sends the measurements from [Wibotic Wireless Charger](https://husarion.com/manuals/panther/panther-wch/) to ROS 2.
+The repository contains `wibotic_connector_can` and `wibotic_msgs` packages. It reads the CAN bus of a [WiBotic wireless charger](https://husarion.com/tutorials/ros-equipment/wch01-02/) receiver over SocketCAN and publishes its measurements to ROS 2.
 
 ## Quick start
 
 ### Add CAN interface
 
+The Husarion CAN01 adapter on a WCH01 receiver runs at 1 Mbit/s (`-s8`).
+
 ```bash
-sudo slcand -o -s6 -t hw -S 3000000 /dev/ttyACM0
-sudo ip link set up can0 type can bitrate 500000
+sudo slcand -o -s8 -t hw -S 3000000 /dev/ttyACM0 can0
+sudo ip link set can0 up
 ```
 
 ### Create workspace
