@@ -1,4 +1,4 @@
-// Copyright 2024 Husarion sp. z o.o.
+// Copyright 2026 Husarion S.A.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,154 +14,247 @@
 
 #include "wibotic_connector_can/wibotic_can_driver_node.hpp"
 
+#include <chrono>
+#include <stdexcept>
+
 namespace wibotic_connector_can
 {
-WiboticCanDriverNode::WiboticCanDriverNode(
-  const std::string & node_name, WiboticCanDriverInterface::SharedPtr wibotic_can_driver,
-  const rclcpp::NodeOptions & options)
-: rclcpp::Node(node_name, options), wibotic_can_driver_(wibotic_can_driver)
 
+namespace
+{
+constexpr auto kReadTimeout = std::chrono::milliseconds(100);
+
+const char * ProtocolName(Protocol protocol)
+{
+  return protocol == Protocol::kCyphal ? "Cyphal (UAVCAN v1)" : "DroneCAN (UAVCAN v0)";
+}
+}  // namespace
+
+WiboticCanDriverNode::WiboticCanDriverNode(
+  const std::string & node_name, const CanFactory & can_factory,
+  const rclcpp::NodeOptions & options)
+: rclcpp::Node(node_name, options), diagnostic_updater_(this)
 {
   RCLCPP_INFO(this->get_logger(), "Initializing node.");
-  if (!wibotic_can_driver_) {
-    throw std::runtime_error("Wibotic CAN driver is not initialized.");
-  }
 
-  DeclareParameters();
-  GetParameters();
+  param_listener_ =
+    std::make_shared<wibotic_connector_can::ParamListener>(this->get_node_parameters_interface());
+  const auto params = param_listener_->get_params();
 
-  try {
-    CreateWiboticCanDriver();
-  } catch (const uavcan_linux::Exception & e) {
-    RCLCPP_FATAL_STREAM(
-      this->get_logger(), "An occurred error during creating WiboticCanDriver: " << e.what());
-    throw;
+  can_ = can_factory(params.can_iface_name);
+  if (!can_) {
+    throw std::runtime_error("CAN interface is not initialized.");
   }
+  node_id_ = static_cast<std::uint8_t>(params.uavcan_node_id);
+  receiver_node_id_ = static_cast<std::uint8_t>(params.receiver_node_id);
 
   wibotic_info_pub_ = this->create_publisher<wibotic_msgs::msg::WiboticInfo>("wibotic_info", 10);
-  wibotic_charger_enable_service_ = this->create_service<std_srvs::srv::SetBool>(
-    "wibotic_charger_enable", std::bind(
-                                &WiboticCanDriverNode::WiboticChargerEnableCallback, this,
-                                std::placeholders::_1, std::placeholders::_2));
+  // A charger enable call can wait for the receiver for seconds; keep it off the group of
+  // the diagnostics timer.
+  service_callback_group_ =
+    this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  charger_enable_service_ = this->create_service<std_srvs::srv::SetBool>(
+    "wibotic_charger_enable",
+    std::bind(
+      &WiboticCanDriverNode::ChargerEnableCallback, this, std::placeholders::_1,
+      std::placeholders::_2),
+    rclcpp::ServicesQoS(), service_callback_group_);
 
-  wibotic_info_timer_ = this->create_wall_timer(
-    std::chrono::duration<float>(update_time_),
-    std::bind(&WiboticCanDriverNode::WiboticInfoTimerCallback, this));
+  diagnostic_updater_.setHardwareID("wibotic_receiver");
+  diagnostic_updater_.add("WiBotic receiver", this, &WiboticCanDriverNode::DiagnoseReceiver);
+
+  receive_thread_ = std::thread(&WiboticCanDriverNode::ReceiveLoop, this);
+
+  // The destructor does not run when the constructor throws; join the thread here instead.
+  try {
+    if (params.charger_enable_on_start != "keep") {
+      const bool enable = params.charger_enable_on_start == "enable";
+      if (const auto error = SetChargerEnabled(enable)) {
+        RCLCPP_WARN_STREAM(
+          this->get_logger(),
+          "Could not " << (enable ? "enable" : "disable") << " the charger on start: " << *error);
+      }
+    }
+  } catch (...) {
+    StopReceiveThread();
+    throw;
+  }
 
   RCLCPP_INFO(this->get_logger(), "Node initialized successfully.");
 }
 
-void WiboticCanDriverNode::DeclareParameters()
-{
-  this->declare_parameter("can_iface_name", "can0");
-  this->declare_parameter("uavcan_node_id", 20);
-  this->declare_parameter("uavcan_node_name", "com.wibotic.ros_connector");
-  this->declare_parameter("update_time", 1.0);
-  this->declare_parameter("max_service_call_retries", 10);
-  this->declare_parameter("spin_duration", 0.1);
-}
+WiboticCanDriverNode::~WiboticCanDriverNode() { StopReceiveThread(); }
 
-void WiboticCanDriverNode::GetParameters()
+void WiboticCanDriverNode::StopReceiveThread()
 {
-  can_iface_name_ = this->get_parameter("can_iface_name").as_string();
-  uavcan_node_id_ = this->get_parameter("uavcan_node_id").as_int();
-  uavcan_node_name_ = this->get_parameter("uavcan_node_name").as_string();
-  update_time_ = this->get_parameter("update_time").as_double();
-  max_service_call_retries_ = this->get_parameter("max_service_call_retries").as_int();
-  spin_duration_ = this->get_parameter("spin_duration").as_double();
-
-  if (update_time_ < spin_duration_) {
-    throw std::runtime_error("Update time must be greater than spin duration.");
+  running_ = false;
+  if (receive_thread_.joinable()) {
+    receive_thread_.join();
   }
 }
 
-void WiboticCanDriverNode::CreateWiboticCanDriver()
+void WiboticCanDriverNode::ReceiveLoop()
 {
-  wibotic_can_driver_->ConfigureUavCan(
-    can_iface_name_, uavcan_node_id_, uavcan_node_name_, max_service_call_retries_);
-  wibotic_can_driver_->CreateUavCanNode();
-  wibotic_can_driver_->CreateWiboticInfoSubscriber();
-  wibotic_can_driver_->Activate();
-
-  wibotic_can_driver_->SetChargerRequestedState(false);
-  wibotic_can_driver_->CallServiceAndSpinForResponse();
-}
-
-wibotic::WiBoticInfo WiboticCanDriverNode::GetWiboticInfo()
-{
-  const auto spin_duration_ms = static_cast<std::size_t>(spin_duration_ * 1000);
-  wibotic_can_driver_->Spin(spin_duration_ms);
-
-  return wibotic_can_driver_->GetWiboticInfo();
-}
-
-void WiboticCanDriverNode::WiboticInfoTimerCallback()
-{
-  if (!wibotic_can_driver_) {
-    throw std::runtime_error("Trying to get WiboticInfo message from nonexisting driver.");
-  }
-
-  wibotic::WiBoticInfo wibotic_info;
-  try {
-    wibotic_info = GetWiboticInfo();
-  } catch (const std::runtime_error & e) {
-    // Skip if there is no messages.
-    return;
-  }
-
-  try {
-    wibotic_info_pub_->publish(ConvertWiboticInfoToMsg(wibotic_info));
-  } catch (const std::runtime_error & e) {
-    RCLCPP_WARN(this->get_logger(), e.what());
+  while (running_ && rclcpp::ok()) {
+    try {
+      if (const auto frame = can_->Read(kReadTimeout)) {
+        HandleFrame(*frame);
+        crc_errors_ = reassembler_.crc_errors();
+        sequence_errors_ = reassembler_.sequence_errors();
+      }
+    } catch (const std::runtime_error & e) {
+      RCLCPP_FATAL_STREAM(this->get_logger(), "CAN interface failed: " << e.what());
+      interface_failed_ = true;
+      rclcpp::shutdown();
+      return;
+    }
   }
 }
 
-void WiboticCanDriverNode::WiboticChargerEnableCallback(
-  const std::shared_ptr<std_srvs::srv::SetBool::Request> request,
-  std::shared_ptr<std_srvs::srv::SetBool::Response> response)
+void WiboticCanDriverNode::HandleFrame(const CanFrame & frame)
 {
-  std::string message = "Charger correctly changed state.";
-  if (!wibotic_can_driver_) {
-    message = "Trying to enable charger on nonexisting driver.";
-    RCLCPP_ERROR_STREAM(this->get_logger(), message);
+  if (dronecan::IsMessage(frame.id, dronecan::kWiboticInfoTypeId, receiver_node_id_)) {
+    if (
+      const auto transfer = reassembler_.Push(
+        frame, Protocol::kDroneCan, dronecan::kWiboticInfoSignature)) {
+      if (const auto info = dronecan::DecodeWiboticInfo(transfer->payload)) {
+        PublishWiboticInfo(*info);
+      }
+    }
+  } else if (cyphal::IsMessage(frame.id, cyphal::kWiboticInfoSubjectId, receiver_node_id_)) {
+    if (const auto transfer = reassembler_.Push(frame, Protocol::kCyphal, 0)) {
+      if (const auto info = cyphal::DecodeWiboticInfo(transfer->payload)) {
+        PublishWiboticInfo(*info);
+      }
+    }
+  } else if (dronecan::IsServiceResponse(
+               frame.id, dronecan::kGetSetServiceId, receiver_node_id_, node_id_)) {
+    if (
+      const auto transfer = reassembler_.Push(
+        frame, Protocol::kDroneCan, dronecan::kGetSetSignature)) {
+      const auto response = dronecan::DecodeGetSetResponse(
+        transfer->payload, receiver_node_id_, transfer->transfer_id);
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        last_response_ = response;
+      }
+      response_cv_.notify_all();
+    }
+  }
+}
+
+void WiboticCanDriverNode::PublishWiboticInfo(const WiboticInfoData & info)
+{
+  wibotic_msgs::msg::WiboticInfo msg;
+  msg.header.stamp = this->now();
+  msg.header.frame_id = "wibotic_receiver";
+  msg.v_mon_batt = info.v_mon_batt;
+  msg.i_battery = info.i_battery;
+  msg.v_rect = info.v_rect;
+  msg.v_mon_charger = info.v_mon_charger;
+  msg.t_board = info.t_board;
+  msg.target_i_batt = info.target_i_batt;
+  msg.i_charger = info.i_charger;
+  msg.i_single_charger2 = info.i_single_charger2;
+  msg.i_single_charger3 = info.i_single_charger3;
+
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    last_info_time_ = msg.header.stamp;
+    last_info_ = info;
+  }
+  wibotic_info_pub_->publish(msg);
+}
+
+std::optional<std::string> WiboticCanDriverNode::SetChargerEnabled(bool enable)
+{
+  std::lock_guard<std::mutex> request_lock(request_mutex_);
+  const auto params = param_listener_->get_params();
+  const auto timeout = std::chrono::duration<double>(params.service_call_timeout);
+
+  for (int attempt = 0; attempt < params.max_service_call_retries; ++attempt) {
+    const std::uint8_t transfer_id = next_transfer_id_;
+    next_transfer_id_ = (next_transfer_id_ + 1) & 0x1F;
+
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      last_response_.reset();
+    }
+    try {
+      for (const auto & frame : dronecan::EncodeGetSetIntegerRequest(
+             kChargerEnableParamIndex, enable ? 1 : 0, node_id_, receiver_node_id_, transfer_id)) {
+        can_->Write(frame);
+      }
+    } catch (const std::runtime_error & e) {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      ++charger_enable_failures_;
+      return std::string("CAN write failed: ") + e.what();
+    }
+
+    std::unique_lock<std::mutex> lock(state_mutex_);
+    const bool replied = response_cv_.wait_for(lock, timeout, [this, transfer_id] {
+      return last_response_ && last_response_->transfer_id == transfer_id;
+    });
+    if (!replied) {
+      continue;
+    }
+    if (last_response_->integer_value != static_cast<std::int64_t>(enable)) {
+      ++charger_enable_failures_;
+      return std::string("charger replied with ChargerEnable = ") +
+             (last_response_->integer_value ? std::to_string(*last_response_->integer_value)
+                                            : std::string("a non-integer value"));
+    }
+    return std::nullopt;
+  }
+
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  ++charger_enable_failures_;
+  return "no reply from the charger after " + std::to_string(params.max_service_call_retries) +
+         " attempts";
+}
+
+void WiboticCanDriverNode::ChargerEnableCallback(
+  const std_srvs::srv::SetBool::Request::SharedPtr request,
+  std_srvs::srv::SetBool::Response::SharedPtr response)
+{
+  if (const auto error = SetChargerEnabled(request->data)) {
     response->success = false;
-    response->message = message;
+    response->message = "Failed to change charger state: " + *error;
+    RCLCPP_ERROR_STREAM(this->get_logger(), response->message);
     return;
   }
-
-  wibotic_can_driver_->SetChargerRequestedState(request->data);
-
-  try {
-    wibotic_can_driver_->CallServiceAndSpinForResponse();
-    response->success = wibotic_can_driver_->GetChargerState() == request->data;
-    response->message = message;
-  } catch (const std::runtime_error & e) {
-    message = "Failed to change charger state: " + std::string(e.what());
-    RCLCPP_ERROR_STREAM(this->get_logger(), message);
-    response->success = false;
-    response->message = message;
-    return;
-  }
+  response->success = true;
+  response->message = "Charger correctly changed state.";
 }
 
-wibotic_msgs::msg::WiboticInfo WiboticCanDriverNode::ConvertWiboticInfoToMsg(
-  const wibotic::WiBoticInfo & wibotic_info)
+void WiboticCanDriverNode::DiagnoseReceiver(diagnostic_updater::DiagnosticStatusWrapper & status)
 {
-  wibotic_msgs::msg::WiboticInfo wibotic_info_msg;
+  const auto params = param_listener_->get_params();
+  std::lock_guard<std::mutex> lock(state_mutex_);
 
-  wibotic_info_msg.header.stamp = this->now();
-  wibotic_info_msg.header.frame_id = "wibotic_receiver";
-  wibotic_info_msg.v_mon_batt = wibotic_info.VMonBatt;
-  wibotic_info_msg.i_battery = wibotic_info.IBattery;
-  wibotic_info_msg.v_rect = wibotic_info.VRect;
-  wibotic_info_msg.v_mon_charger = wibotic_info.VMonCharger;
-  wibotic_info_msg.t_board = wibotic_info.TBoard;
-  wibotic_info_msg.target_i_batt = wibotic_info.TargetIBatt;
-  wibotic_info_msg.i_charger = wibotic_info.ICharger;
-  wibotic_info_msg.i_single_charger2 = wibotic_info.ISingleCharger2;
-  wibotic_info_msg.i_single_charger3 = wibotic_info.ISingleCharger3;
+  status.add("CRC errors", crc_errors_.load());
+  status.add("Frame sequence errors", sequence_errors_.load());
+  status.add("Charger enable failures", charger_enable_failures_);
 
-  return wibotic_info_msg;
+  if (!last_info_time_) {
+    status.summary(
+      diagnostic_msgs::msg::DiagnosticStatus::WARN,
+      "No WiBoticInfo received. Check the CAN wiring, bitrate and the receiver's power.");
+    return;
+  }
+
+  const double age = (this->now() - *last_info_time_).seconds();
+  status.add("Protocol", ProtocolName(last_info_->protocol));
+  status.add("Last WiBoticInfo age (s)", age);
+  if (last_info_->cyphal_status) {
+    status.add("Cyphal status byte", static_cast<int>(*last_info_->cyphal_status));
+  }
+
+  if (age > params.data_timeout) {
+    status.summary(diagnostic_msgs::msg::DiagnosticStatus::WARN, "WiBoticInfo is stale.");
+    return;
+  }
+  status.summary(diagnostic_msgs::msg::DiagnosticStatus::OK, "Receiving WiBoticInfo.");
 }
 
 }  // namespace wibotic_connector_can

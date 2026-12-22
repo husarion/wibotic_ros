@@ -1,0 +1,47 @@
+wibotic_connector_can:
+  can_iface_name:
+    type: string
+    default_value: can0
+    description: SocketCAN interface the WiBotic Onboard Charger is connected to.
+    read_only: true
+  charger_enable_on_start:
+    type: string
+    default_value: keep
+    description: >
+      What to write to the charger's ChargerEnable parameter at startup. "keep" sends nothing:
+      any parameter access switches the charger's telemetry to Cyphal until its next power loss.
+    read_only: true
+    validation:
+      one_of<>: [[keep, enable, disable]]
+  data_timeout:
+    type: double
+    default_value: 3.0
+    description: Seconds without WiBoticInfo before diagnostics report a warning.
+    validation:
+      gt<>: [0.0]
+  max_service_call_retries:
+    type: int
+    default_value: 3
+    description: Attempts of a ChargerEnable write before the service call fails.
+    validation:
+      gt_eq<>: [1]
+  receiver_node_id:
+    type: int
+    default_value: 18
+    description: UAVCAN node ID of the WiBotic Onboard Charger (WiBotic default 18).
+    read_only: true
+    validation:
+      bounds<>: [1, 127]
+  service_call_timeout:
+    type: double
+    default_value: 0.5
+    description: Seconds to wait for the charger's reply to one ChargerEnable write.
+    validation:
+      gt<>: [0.0]
+  uavcan_node_id:
+    type: int
+    default_value: 20
+    description: DroneCAN node ID this node uses for parameter requests.
+    read_only: true
+    validation:
+      bounds<>: [1, 127]

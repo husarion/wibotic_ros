@@ -1,79 +1,55 @@
 cmake_minimum_required(VERSION 3.20)
 project(wibotic_connector_can)
 
-option(USE_SUPERBUILD "Whether or not a superbuild should be invoked" ON)
-if(USE_SUPERBUILD)
-  include(cmake/SuperBuild.cmake)
-endif()
-
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
 
-set(PACKAGE_DEPENDENCIES ament_cmake rclcpp wibotic_msgs std_srvs)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-foreach(PACKAGE IN ITEMS ${PACKAGE_DEPENDENCIES})
-  find_package(${PACKAGE} REQUIRED)
-endforeach()
+find_package(ament_cmake REQUIRED)
+find_package(diagnostic_updater REQUIRED)
+find_package(generate_parameter_library REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(std_srvs REQUIRED)
+find_package(wibotic_msgs REQUIRED)
 
-include_directories(${CMAKE_INSTALL_PREFIX}/include)
+generate_parameter_library(wibotic_connector_can_parameters
+                           src/wibotic_connector_can_parameters.yaml)
 
-add_library(wibotic_can_driver src/wibotic_can_driver.cpp)
-add_dependencies(wibotic_can_driver uavcan linux_uavcan)
-target_compile_options(wibotic_can_driver PRIVATE -std=c++11)
+add_library(uavcan_codec STATIC src/uavcan_codec.cpp)
 target_include_directories(
-  wibotic_can_driver BEFORE
-  PUBLIC ${CMAKE_CURRENT_BINARY_DIR}/uavcan/include
-         ${CMAKE_CURRENT_BINARY_DIR}/linux_uavcan/include)
-target_include_directories(
-  wibotic_can_driver
-  PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-         $<INSTALL_INTERFACE:include>)
+  uavcan_codec PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+                      $<INSTALL_INTERFACE:include>)
+set_target_properties(uavcan_codec PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-set(UAVCAN_LIB ${CMAKE_CURRENT_BINARY_DIR}/uavcan/lib/libuavcan.a)
+add_library(wibotic_can_driver_node STATIC src/socket_can.cpp
+                                           src/wibotic_can_driver_node.cpp)
+target_link_libraries(
+  wibotic_can_driver_node
+  PUBLIC uavcan_codec wibotic_connector_can_parameters
+         diagnostic_updater::diagnostic_updater rclcpp::rclcpp
+         ${std_srvs_TARGETS} ${wibotic_msgs_TARGETS})
 
-target_link_libraries(wibotic_can_driver ${UAVCAN_LIB} rt)
+add_executable(wibotic_connector_can src/main.cpp)
+target_link_libraries(wibotic_connector_can wibotic_can_driver_node)
 
-add_executable(wibotic_connector_can src/wibotic_can_driver_node.cpp
-                                     src/main.cpp)
-add_dependencies(wibotic_can_driver uavcan linux_uavcan)
-target_compile_options(wibotic_connector_can PRIVATE -std=c++17)
-target_include_directories(
-  wibotic_connector_can
-  PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-         $<INSTALL_INTERFACE:include>
-         ${CMAKE_CURRENT_BINARY_DIR}/uavcan/include
-         ${CMAKE_CURRENT_BINARY_DIR}/linux_uavcan/include)
-
-target_link_libraries(wibotic_connector_can wibotic_can_driver rclcpp::rclcpp
-                      ${std_srvs_TARGETS} ${wibotic_msgs_TARGETS})
-
-install(TARGETS wibotic_connector_can wibotic_can_driver
-        DESTINATION lib/${PROJECT_NAME})
+install(TARGETS wibotic_connector_can DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
-  find_package(ament_cmake_gmock REQUIRED)
-  find_package(ros_testing REQUIRED)
 
-  # Unit tests
-  ament_add_gmock(
+  set(TEST_ENV ROS_DOMAIN_ID=89 ROS_LOCALHOST_ONLY=1)
+
+  ament_add_gtest(${PROJECT_NAME}_test_uavcan_codec test/test_uavcan_codec.cpp)
+  target_link_libraries(${PROJECT_NAME}_test_uavcan_codec uavcan_codec)
+
+  ament_add_gtest(
     ${PROJECT_NAME}_test_wibotic_can_driver_node
-    test/unit/test_wibotic_can_driver_node.cpp src/wibotic_can_driver_node.cpp)
-  target_include_directories(
-    ${PROJECT_NAME}_test_wibotic_can_driver_node
-    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-           $<INSTALL_INTERFACE:include>)
-  target_link_libraries(
-    ${PROJECT_NAME}_test_wibotic_can_driver_node wibotic_can_driver
-    rclcpp::rclcpp ${std_srvs_TARGETS} ${wibotic_msgs_TARGETS})
-
-  # Integration tests
-  option(TEST_INTEGRATION "Run integration tests" ON)
-  if(TEST_INTEGRATION)
-    add_ros_test(test/integration/wibotic_connector_can.test.py)
-  endif()
-
+    test/test_wibotic_can_driver_node.cpp ENV ${TEST_ENV} TIMEOUT 120)
+  target_link_libraries(${PROJECT_NAME}_test_wibotic_can_driver_node
+                        wibotic_can_driver_node)
 endif()
 
 ament_package()

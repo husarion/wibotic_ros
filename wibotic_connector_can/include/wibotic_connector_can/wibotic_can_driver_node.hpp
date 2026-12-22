@@ -1,4 +1,4 @@
-// Copyright 2024 Husarion sp. z o.o.
+// Copyright 2026 Husarion S.A.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,55 +15,86 @@
 #ifndef WIBOTIC_CONNECTOR_CAN_WIBOTIC_CAN_DRIVER_NODE_HPP_
 #define WIBOTIC_CONNECTOR_CAN_WIBOTIC_CAN_DRIVER_NODE_HPP_
 
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
 
+#include <diagnostic_updater/diagnostic_updater.hpp>
 #include <rclcpp/rclcpp.hpp>
-
 #include <std_srvs/srv/set_bool.hpp>
 
 #include "wibotic_msgs/msg/wibotic_info.hpp"
 
-// RCLCPP is compiling with C++17, so we need to define UAVCAN_CPP_VERSION to UAVCAN_CPP11
-// to avoid compilation errors and silent them.
-#define UAVCAN_CPP_VERSION UAVCAN_CPP11
-#include "wibotic_connector_can/wibotic_can_driver.hpp"
+#include "wibotic_connector_can/socket_can.hpp"
+#include "wibotic_connector_can/uavcan_codec.hpp"
+#include "wibotic_connector_can/wibotic_connector_can_parameters.hpp"
 
 namespace wibotic_connector_can
 {
 
+constexpr std::uint16_t kChargerEnableParamIndex = 28;
+
 class WiboticCanDriverNode : public rclcpp::Node
 {
 public:
+  using CanFactory = std::function<CanInterface::SharedPtr(const std::string & iface_name)>;
+
+  // `can_factory` opens the interface named by the can_iface_name parameter.
   WiboticCanDriverNode(
-    const std::string & node_name, WiboticCanDriverInterface::SharedPtr wibotic_can_driver,
+    const std::string & node_name, const CanFactory & can_factory,
     const rclcpp::NodeOptions & options = rclcpp::NodeOptions());
+  ~WiboticCanDriverNode() override;
+
+  // True once the CAN interface failed at runtime; the process should exit non-zero.
+  bool InterfaceFailed() const { return interface_failed_; }
+
+  // Writes ChargerEnable and waits for the charger's reply. Returns an error message on failure.
+  std::optional<std::string> SetChargerEnabled(bool enable);
 
 protected:
-  void DeclareParameters();
-  void GetParameters();
+  void StopReceiveThread();
+  void ReceiveLoop();
+  void HandleFrame(const CanFrame & frame);
+  void PublishWiboticInfo(const WiboticInfoData & info);
+  void ChargerEnableCallback(
+    const std_srvs::srv::SetBool::Request::SharedPtr request,
+    std_srvs::srv::SetBool::Response::SharedPtr response);
+  void DiagnoseReceiver(diagnostic_updater::DiagnosticStatusWrapper & status);
 
-  void CreateWiboticCanDriver();
-  wibotic::WiBoticInfo GetWiboticInfo();
+  std::shared_ptr<wibotic_connector_can::ParamListener> param_listener_;
+  std::uint8_t node_id_;
+  std::uint8_t receiver_node_id_;
 
-  void WiboticInfoTimerCallback();
-  void WiboticChargerEnableCallback(
-    const std::shared_ptr<std_srvs::srv::SetBool::Request> request,
-    std::shared_ptr<std_srvs::srv::SetBool::Response> response);
+  CanInterface::SharedPtr can_;
+  TransferReassembler reassembler_;
 
-  wibotic_msgs::msg::WiboticInfo ConvertWiboticInfoToMsg(const wibotic::WiBoticInfo & wibotic_info);
-
-  std::string can_iface_name_;
-  std::size_t uavcan_node_id_;
-  std::string uavcan_node_name_;
-  float update_time_;
-  float spin_duration_;
-  std::size_t max_service_call_retries_;
-
-  WiboticCanDriverInterface::SharedPtr wibotic_can_driver_;
-
-  rclcpp::TimerBase::SharedPtr wibotic_info_timer_;
   rclcpp::Publisher<wibotic_msgs::msg::WiboticInfo>::SharedPtr wibotic_info_pub_;
-  rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr wibotic_charger_enable_service_;
+  rclcpp::CallbackGroup::SharedPtr service_callback_group_;
+  rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr charger_enable_service_;
+  diagnostic_updater::Updater diagnostic_updater_;
+
+  std::mutex state_mutex_;
+  std::condition_variable response_cv_;
+  std::optional<GetSetResponse> last_response_;
+  std::optional<rclcpp::Time> last_info_time_;
+  std::optional<WiboticInfoData> last_info_;
+  std::size_t charger_enable_failures_ = 0;
+  // Copies of the reassembler's counters: the reassembler lives in the receive thread.
+  std::atomic_size_t crc_errors_{0};
+  std::atomic_size_t sequence_errors_{0};
+
+  std::mutex request_mutex_;
+  std::uint8_t next_transfer_id_ = 0;
+
+  std::atomic_bool running_{true};
+  std::atomic_bool interface_failed_{false};
+  std::thread receive_thread_;
 };
 
 }  // namespace wibotic_connector_can

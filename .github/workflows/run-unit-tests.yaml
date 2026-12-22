@@ -35,8 +35,7 @@ jobs:
                     "wibotic_connector_can"
                 ],
                 "cmake-args": [
-                    "-DCMAKE_BUILD_TYPE=Release",
-                    "-DTEST_INTEGRATION=OFF"
+                    "-DCMAKE_BUILD_TYPE=Release"
                 ]
               },
               "test": {

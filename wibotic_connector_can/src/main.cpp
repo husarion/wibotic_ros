@@ -1,4 +1,4 @@
-// Copyright 2024 Husarion sp. z o.o.
+// Copyright 2026 Husarion S.A.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,21 +18,27 @@
 
 #include <rclcpp/rclcpp.hpp>
 
+#include "wibotic_connector_can/socket_can.hpp"
 #include "wibotic_connector_can/wibotic_can_driver_node.hpp"
 
 int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
+  int exit_code = 0;
   try {
-    auto wibotic_can_driver = std::make_shared<wibotic_connector_can::WiboticCanDriver>();
-    auto wibotic_can_driver_node = std::make_shared<wibotic_connector_can::WiboticCanDriverNode>(
-      "wibotic_can_driver", wibotic_can_driver);
-    rclcpp::spin(wibotic_can_driver_node);
-  } catch (const std::runtime_error & e) {
-    std::cerr << "[wibotic_can_driver] Caught exception: " << e.what() << std::endl;
+    auto node = std::make_shared<wibotic_connector_can::WiboticCanDriverNode>(
+      "wibotic_can_driver", [](const std::string & iface_name) {
+        return std::make_shared<wibotic_connector_can::SocketCan>(iface_name);
+      });
+    rclcpp::executors::MultiThreadedExecutor executor;
+    executor.add_node(node);
+    executor.spin();
+    exit_code = node->InterfaceFailed() ? 1 : 0;
+  } catch (const std::exception & e) {
+    std::cerr << "[wibotic_can_driver] " << e.what() << std::endl;
+    exit_code = 1;
   }
 
-  std::cout << "[wibotic_can_driver] Shutting down" << std::endl;
   rclcpp::shutdown();
-  return 0;
+  return exit_code;
 }
