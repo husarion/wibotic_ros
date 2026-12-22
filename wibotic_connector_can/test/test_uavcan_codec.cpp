@@ -182,6 +182,27 @@ TEST(TransferReassembler, RestartsOnNewStartFrame)
   EXPECT_TRUE(PushAll(reassembler, test::kCyphalInfoOffDock, Protocol::kCyphal, 0));
 }
 
+TEST(TransferReassembler, DropsTransferThatNeverEnds)
+{
+  TransferReassembler reassembler;
+  auto frame = Frames(test::kCyphalInfoOffDock)[0];
+  ASSERT_FALSE(reassembler.Push(frame, Protocol::kCyphal, 0));
+  bool toggle = false;
+  for (int i = 0; i < 20; ++i) {
+    frame.data[frame.len - 1] = static_cast<std::uint8_t>((toggle ? 0x20 : 0x00) | 0x00);
+    toggle = !toggle;
+    EXPECT_FALSE(reassembler.Push(frame, Protocol::kCyphal, 0));
+  }
+  EXPECT_GT(reassembler.sequence_errors(), 0u);
+  EXPECT_TRUE(PushAll(reassembler, test::kCyphalInfoOffDock, Protocol::kCyphal, 0));
+}
+
+TEST(FrameMatching, CyphalRejectsAnonymousAndReservedBit)
+{
+  EXPECT_FALSE(cyphal::IsMessage(0x106FD212 | (1u << 24), cyphal::kWiboticInfoSubjectId, 18));
+  EXPECT_FALSE(cyphal::IsMessage(0x106FD212 | 0x80, cyphal::kWiboticInfoSubjectId, 18));
+}
+
 TEST(TransferReassembler, KeepsSessionsPerCanId)
 {
   const auto v0 = Frames(test::kDroneCanInfoOffDock);

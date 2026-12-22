@@ -58,6 +58,7 @@ public:
   std::optional<std::string> SetChargerEnabled(bool enable);
 
 protected:
+  void StopReceiveThread();
   void ReceiveLoop();
   void HandleFrame(const CanFrame & frame);
   void PublishWiboticInfo(const WiboticInfoData & info);
@@ -67,7 +68,6 @@ protected:
   void DiagnoseReceiver(diagnostic_updater::DiagnosticStatusWrapper & status);
 
   std::shared_ptr<wibotic_connector_can::ParamListener> param_listener_;
-  wibotic_connector_can::Params params_;
   std::uint8_t node_id_;
   std::uint8_t receiver_node_id_;
 
@@ -75,6 +75,7 @@ protected:
   TransferReassembler reassembler_;
 
   rclcpp::Publisher<wibotic_msgs::msg::WiboticInfo>::SharedPtr wibotic_info_pub_;
+  rclcpp::CallbackGroup::SharedPtr service_callback_group_;
   rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr charger_enable_service_;
   diagnostic_updater::Updater diagnostic_updater_;
 

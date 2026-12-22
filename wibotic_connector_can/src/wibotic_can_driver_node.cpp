@@ -39,39 +39,53 @@ WiboticCanDriverNode::WiboticCanDriverNode(
 
   param_listener_ =
     std::make_shared<wibotic_connector_can::ParamListener>(this->get_node_parameters_interface());
-  params_ = param_listener_->get_params();
+  const auto params = param_listener_->get_params();
 
-  can_ = can_factory(params_.can_iface_name);
+  can_ = can_factory(params.can_iface_name);
   if (!can_) {
     throw std::runtime_error("CAN interface is not initialized.");
   }
-  node_id_ = static_cast<std::uint8_t>(params_.uavcan_node_id);
-  receiver_node_id_ = static_cast<std::uint8_t>(params_.receiver_node_id);
+  node_id_ = static_cast<std::uint8_t>(params.uavcan_node_id);
+  receiver_node_id_ = static_cast<std::uint8_t>(params.receiver_node_id);
 
   wibotic_info_pub_ = this->create_publisher<wibotic_msgs::msg::WiboticInfo>("wibotic_info", 10);
+  // A charger enable call can wait for the receiver for seconds; keep it off the group of
+  // the diagnostics timer.
+  service_callback_group_ =
+    this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   charger_enable_service_ = this->create_service<std_srvs::srv::SetBool>(
-    "wibotic_charger_enable", std::bind(
-                                &WiboticCanDriverNode::ChargerEnableCallback, this,
-                                std::placeholders::_1, std::placeholders::_2));
+    "wibotic_charger_enable",
+    std::bind(
+      &WiboticCanDriverNode::ChargerEnableCallback, this, std::placeholders::_1,
+      std::placeholders::_2),
+    rclcpp::ServicesQoS(), service_callback_group_);
 
   diagnostic_updater_.setHardwareID("wibotic_receiver");
   diagnostic_updater_.add("WiBotic receiver", this, &WiboticCanDriverNode::DiagnoseReceiver);
 
   receive_thread_ = std::thread(&WiboticCanDriverNode::ReceiveLoop, this);
 
-  if (params_.charger_enable_on_start != "keep") {
-    const bool enable = params_.charger_enable_on_start == "enable";
-    if (const auto error = SetChargerEnabled(enable)) {
-      RCLCPP_WARN_STREAM(
-        this->get_logger(),
-        "Could not " << (enable ? "enable" : "disable") << " the charger on start: " << *error);
+  // The destructor does not run when the constructor throws; join the thread here instead.
+  try {
+    if (params.charger_enable_on_start != "keep") {
+      const bool enable = params.charger_enable_on_start == "enable";
+      if (const auto error = SetChargerEnabled(enable)) {
+        RCLCPP_WARN_STREAM(
+          this->get_logger(),
+          "Could not " << (enable ? "enable" : "disable") << " the charger on start: " << *error);
+      }
     }
+  } catch (...) {
+    StopReceiveThread();
+    throw;
   }
 
   RCLCPP_INFO(this->get_logger(), "Node initialized successfully.");
 }
 
-WiboticCanDriverNode::~WiboticCanDriverNode()
+WiboticCanDriverNode::~WiboticCanDriverNode() { StopReceiveThread(); }
+
+void WiboticCanDriverNode::StopReceiveThread()
 {
   running_ = false;
   if (receive_thread_.joinable()) {
@@ -155,9 +169,10 @@ void WiboticCanDriverNode::PublishWiboticInfo(const WiboticInfoData & info)
 std::optional<std::string> WiboticCanDriverNode::SetChargerEnabled(bool enable)
 {
   std::lock_guard<std::mutex> request_lock(request_mutex_);
-  const auto timeout = std::chrono::duration<double>(params_.service_call_timeout);
+  const auto params = param_listener_->get_params();
+  const auto timeout = std::chrono::duration<double>(params.service_call_timeout);
 
-  for (int attempt = 0; attempt < params_.max_service_call_retries; ++attempt) {
+  for (int attempt = 0; attempt < params.max_service_call_retries; ++attempt) {
     const std::uint8_t transfer_id = next_transfer_id_;
     next_transfer_id_ = (next_transfer_id_ + 1) & 0x1F;
 
@@ -194,7 +209,7 @@ std::optional<std::string> WiboticCanDriverNode::SetChargerEnabled(bool enable)
 
   std::lock_guard<std::mutex> lock(state_mutex_);
   ++charger_enable_failures_;
-  return "no reply from the charger after " + std::to_string(params_.max_service_call_retries) +
+  return "no reply from the charger after " + std::to_string(params.max_service_call_retries) +
          " attempts";
 }
 
@@ -214,7 +229,7 @@ void WiboticCanDriverNode::ChargerEnableCallback(
 
 void WiboticCanDriverNode::DiagnoseReceiver(diagnostic_updater::DiagnosticStatusWrapper & status)
 {
-  params_ = param_listener_->get_params();
+  const auto params = param_listener_->get_params();
   std::lock_guard<std::mutex> lock(state_mutex_);
 
   status.add("CRC errors", crc_errors_.load());
@@ -235,7 +250,7 @@ void WiboticCanDriverNode::DiagnoseReceiver(diagnostic_updater::DiagnosticStatus
     status.add("Cyphal status byte", static_cast<int>(*last_info_->cyphal_status));
   }
 
-  if (age > params_.data_timeout) {
+  if (age > params.data_timeout) {
     status.summary(diagnostic_msgs::msg::DiagnosticStatus::WARN, "WiBoticInfo is stale.");
     return;
   }

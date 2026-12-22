@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -58,6 +60,9 @@ public:
 
   void Write(const CanFrame & frame) override
   {
+    if (fail_writes_) {
+      throw std::runtime_error("No buffer space available");
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     written_.push_back(frame);
     const std::uint8_t tail = frame.data[frame.len - 1];
@@ -67,7 +72,10 @@ public:
     // The request's last frame: reply with a captured response carrying its transfer ID. The
     // transfer CRC does not cover the transfer ID, so only the tail bytes change.
     const std::uint8_t transfer_id = tail & 0x1F;
-    const bool enable = written_.size() >= 2 && written_[written_.size() - 2].data[4] == 0x01;
+    bool enable = written_.size() >= 2 && written_[written_.size() - 2].data[4] == 0x01;
+    if (reply_opposite_) {
+      enable = !enable;
+    }
     for (auto response : test::Frames(
            enable ? test::kGetSetEnableResponseTid1 : test::kGetSetDisableResponseTid0)) {
       auto & response_tail = response.data[response.len - 1];
@@ -91,12 +99,16 @@ public:
   }
 
   void SetRespond(bool respond) { respond_ = respond; }
+  void SetFailWrites(bool fail) { fail_writes_ = fail; }
+  void SetReplyOpposite(bool opposite) { reply_opposite_ = opposite; }
 
 private:
   std::mutex mutex_;
   std::deque<CanFrame> rx_;
   std::vector<CanFrame> written_;
   std::atomic_bool respond_{true};
+  std::atomic_bool fail_writes_{false};
+  std::atomic_bool reply_opposite_{false};
 };
 
 class TestWiboticCanDriverNode : public ::testing::Test
@@ -231,6 +243,24 @@ TEST_F(TestWiboticCanDriverNode, ChargerEnableFailsWithoutReply)
   ASSERT_TRUE(error);
   EXPECT_NE(error->find("2 attempts"), std::string::npos);
   EXPECT_EQ(can_->Written().size(), 4u);
+}
+
+TEST_F(TestWiboticCanDriverNode, ChargerEnableFailsWhenWriteFails)
+{
+  can_->SetFailWrites(true);
+  CreateNode();
+  const auto error = node_->SetChargerEnabled(true);
+  ASSERT_TRUE(error);
+  EXPECT_NE(error->find("CAN write failed"), std::string::npos);
+}
+
+TEST_F(TestWiboticCanDriverNode, ChargerEnableFailsWhenReceiverKeepsOtherValue)
+{
+  can_->SetReplyOpposite(true);
+  CreateNode();
+  const auto error = node_->SetChargerEnabled(true);
+  ASSERT_TRUE(error);
+  EXPECT_NE(error->find("ChargerEnable = 0"), std::string::npos);
 }
 
 TEST_F(TestWiboticCanDriverNode, EnablesChargerOnStartWhenAsked)

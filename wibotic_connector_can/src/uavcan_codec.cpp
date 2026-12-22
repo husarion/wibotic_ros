@@ -28,6 +28,9 @@ constexpr std::uint8_t kTailEnd = 0x40;
 constexpr std::uint8_t kTailToggle = 0x20;
 constexpr std::uint8_t kTransferIdMask = 0x1F;
 constexpr std::uint8_t kNodeIdMask = 0x7F;
+// The longest transfer we decode is 31 bytes; anything longer is dropped, so a faulty sender
+// cannot grow the buffer without bound.
+constexpr std::size_t kMaxTransferBytes = 64;
 
 std::uint16_t ReadU16(const std::uint8_t * p) { return p[0] | (p[1] << 8); }
 
@@ -122,6 +125,11 @@ std::optional<TransferReassembler::Transfer> TransferReassembler::Push(
   }
   Session & session = it->second;
   if (session.transfer_id != transfer_id || session.next_toggle != toggle) {
+    ++sequence_errors_;
+    sessions_.erase(it);
+    return std::nullopt;
+  }
+  if (session.buffer.size() + frame.len - 1 > kMaxTransferBytes) {
     ++sequence_errors_;
     sessions_.erase(it);
     return std::nullopt;
@@ -269,6 +277,8 @@ namespace cyphal
 namespace
 {
 constexpr std::uint32_t kServiceNotMessage = 1u << 25;
+constexpr std::uint32_t kAnonymous = 1u << 24;
+constexpr std::uint32_t kReservedBit7 = 1u << 7;
 constexpr std::uint32_t kReservedBitsMask = 0x7u << 21;
 constexpr std::uint32_t kReservedBitsMessage = 0x3u << 21;
 constexpr std::size_t kWiboticInfoSize = 29;
@@ -276,7 +286,8 @@ constexpr std::size_t kWiboticInfoSize = 29;
 
 bool IsMessage(std::uint32_t can_id, std::uint16_t subject_id, std::uint8_t source_node_id)
 {
-  return !(can_id & kServiceNotMessage) && (can_id & kReservedBitsMask) == kReservedBitsMessage &&
+  return !(can_id & (kServiceNotMessage | kAnonymous | kReservedBit7)) &&
+         (can_id & kReservedBitsMask) == kReservedBitsMessage &&
          ((can_id >> 8) & 0x1FFF) == subject_id && (can_id & kNodeIdMask) == source_node_id;
 }
 

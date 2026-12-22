@@ -57,7 +57,11 @@ SocketCan::SocketCan(const std::string & iface_name) : iface_name_(iface_name)
   can_filter filter{};
   filter.can_id = CAN_EFF_FLAG;
   filter.can_mask = CAN_EFF_FLAG | CAN_RTR_FLAG;
-  ::setsockopt(fd_, SOL_CAN_RAW, CAN_RAW_FILTER, &filter, sizeof(filter));
+  if (::setsockopt(fd_, SOL_CAN_RAW, CAN_RAW_FILTER, &filter, sizeof(filter)) < 0) {
+    const auto error = SystemError("Cannot set CAN filter on '" + iface_name + "'");
+    ::close(fd_);
+    throw error;
+  }
 
   sockaddr_can addr{};
   addr.can_family = AF_CAN;
@@ -116,11 +120,16 @@ std::optional<CanFrame> SocketCan::Read(std::chrono::milliseconds timeout)
 
 void SocketCan::Write(const CanFrame & frame)
 {
+  if (frame.len > CAN_MAX_DLEN) {
+    throw std::runtime_error("CAN frame longer than 8 bytes");
+  }
   can_frame raw{};
   raw.can_id = (frame.id & CAN_EFF_MASK) | CAN_EFF_FLAG;
   raw.can_dlc = frame.len;
   std::memcpy(raw.data, frame.data.data(), frame.len);
-  if (::write(fd_, &raw, sizeof(raw)) != sizeof(raw)) {
+  // Non-blocking: with nobody ACKing on the bus the send buffer fills up, and a blocking write
+  // would hang the service callback forever.
+  if (::send(fd_, &raw, sizeof(raw), MSG_DONTWAIT) != sizeof(raw)) {
     throw SystemError("write on '" + iface_name_ + "' failed");
   }
 }

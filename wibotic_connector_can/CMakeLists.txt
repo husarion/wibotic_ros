@@ -18,14 +18,14 @@ find_package(wibotic_msgs REQUIRED)
 generate_parameter_library(wibotic_connector_can_parameters
                            src/wibotic_connector_can_parameters.yaml)
 
-add_library(uavcan_codec src/uavcan_codec.cpp)
+add_library(uavcan_codec STATIC src/uavcan_codec.cpp)
 target_include_directories(
   uavcan_codec PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
                       $<INSTALL_INTERFACE:include>)
 set_target_properties(uavcan_codec PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-add_library(wibotic_can_driver_node src/socket_can.cpp
-                                    src/wibotic_can_driver_node.cpp)
+add_library(wibotic_can_driver_node STATIC src/socket_can.cpp
+                                           src/wibotic_can_driver_node.cpp)
 target_link_libraries(
   wibotic_can_driver_node
   PUBLIC uavcan_codec wibotic_connector_can_parameters

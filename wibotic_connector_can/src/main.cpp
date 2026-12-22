@@ -30,7 +30,9 @@ int main(int argc, char ** argv)
       "wibotic_can_driver", [](const std::string & iface_name) {
         return std::make_shared<wibotic_connector_can::SocketCan>(iface_name);
       });
-    rclcpp::spin(node);
+    rclcpp::executors::MultiThreadedExecutor executor;
+    executor.add_node(node);
+    executor.spin();
     exit_code = node->InterfaceFailed() ? 1 : 0;
   } catch (const std::exception & e) {
     std::cerr << "[wibotic_can_driver] " << e.what() << std::endl;
